@@ -1,6 +1,6 @@
 # Greenplum Tools 開發與審查規範
 
-本規範定義 `greenplum-tools` 專案之通用開發、安全性防護與 AI 協同審查原則，所有 AI 代理與開發者均須嚴格遵守。
+本規範定義 `greenplum-tools` 專案之通用開發、安全性防護與 AI 協同審查原則。
 
 ---
 
