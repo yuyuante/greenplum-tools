@@ -1,4 +1,7 @@
--- 部署時函式建立與收回 PUBLIC 的 EXECUTE 在同一交易內完成，避免中間有人能呼叫
+-- 部署用 psql 執行；遇錯即停止，避免建立函式失敗後仍繼續，造成部署結果被誤判成功
+\set ON_ERROR_STOP on
+
+-- 函式建立與收回 PUBLIC 的 EXECUTE 在同一交易內完成，避免中間有人能呼叫
 BEGIN;
 
 CREATE OR REPLACE FUNCTION db_owner.proc_exec_sp(
@@ -22,6 +25,7 @@ DECLARE
     v_debug_msg_desc    TEXT;        -- 目前執行段落描述
     v_t1                TEXT;        -- 例外：message_text
     v_t2                TEXT;        -- 例外：returned_sqlstate
+    v_own_err           TEXT := NULL; -- 本函式自己驗證失敗時的固定訊息；有值才原樣回傳，否則一律遮罩
     v_debug_me          TEXT := NULL; -- 累積 debug 訊息字串
 
     -- 業務邏輯變數
@@ -37,6 +41,8 @@ DECLARE
     v_rec      RECORD;               -- 迴圈用：目標 SP 本次新建的暫存表
 
     -- 單一常值：字串（'' 為跳脫的單引號）、數字、NULL、TRUE、FALSE；不支援 ::型別（避免解析到呼叫者自建的型別）
+    -- 空白只認 ASCII（空格、Tab、換行、換頁、CR），與 SQL 詞法分析器一致；不用 [[:space:]]，避免非 ASCII 空白被接受
+    c_s        CONSTANT TEXT := '[ ' || CHR(9) || CHR(10) || CHR(12) || CHR(13) || ']*';
     c_lit      CONSTANT TEXT := '(''([^'']|'''')*''|[+-]?[0-9]+([.][0-9]+)?|NULL|TRUE|FALSE)';
 BEGIN
 /****************************************************************
@@ -48,10 +54,13 @@ BEGIN
 ** 說    明 : 以 SECURITY DEFINER 代使用者執行 db_owner 內 proc_ 開頭的 SP。
 **            輸入為 SP 完整呼叫字串（含 Schema 與參數），僅允許常值參數（不含型別轉換），
 **            以避免擁有者權限被用來執行任意 SQL。回傳目標 SP 的回傳值。
-**            目標限定：Schema 為 db_owner、擁有者為本函式擁有者、非彙總與窗函式、不回傳多列。
+**            目標限定：Schema 為 db_owner、擁有者為本函式擁有者、非彙總與窗函式、不回傳多列、db_owner 無同名型別；
+**            呼叫者暫存 Schema 內不得有不屬於函式擁有者的物件。
 **            錯誤訊息：本函式自己的驗證訊息原樣回傳；其餘錯誤（含目標 SP 失敗）只回傳
 **            固定文字與 SQLSTATE，不附原訊息與 context，避免參數值外洩。
 ** 資 料 表 : pg_catalog.pg_proc         ([R]ead)
+**            pg_catalog.pg_namespace    ([R]ead)
+**            pg_catalog.pg_type         ([R]ead)
 **            pg_catalog.pg_class        ([R]ead)
 **            pg_catalog.pg_roles        ([R]ead)
 **            db_owner.debug_log_s       ([W]rite)
@@ -94,10 +103,11 @@ BEGIN
     -- 規則一律用方括號表示字元（[.] [(] [)]），不依賴反斜線跳脫；
     -- 錯誤訊息一律使用固定文字，不回顯輸入內容，避免參數中的敏感資料外洩
     v_m := regexp_matches(p_sp_call,
-        '^[[:space:]]*([a-z_][a-z0-9_]*)[[:space:]]*[.][[:space:]]*([a-z_][a-z0-9_]*)[[:space:]]*[(](.*)[)][[:space:]]*;?[[:space:]]*$',
+        '^' || c_s || '([a-z_][a-z0-9_]*)' || c_s || '[.]' || c_s || '([a-z_][a-z0-9_]*)' || c_s || '[(](.*)[)]' || c_s || ';?' || c_s || '$',
         'i');
     IF v_m IS NULL THEN
-        RAISE EXCEPTION 'proc_exec_sp: 呼叫格式不正確，須為 db_owner.name(參數)';
+        v_own_err := 'proc_exec_sp: 呼叫格式不正確，須為 db_owner.name(參數)';
+        RAISE EXCEPTION '%', v_own_err;
     END IF;
     v_schema := LOWER(v_m[1]);
     v_name   := LOWER(v_m[2]);
@@ -105,16 +115,19 @@ BEGIN
 
     -- 只允許 db_owner：其他 Schema（含呼叫者可建立物件的暫存 Schema、public）都不執行
     IF v_schema <> 'db_owner' THEN
-        RAISE EXCEPTION 'proc_exec_sp: Schema 須為 db_owner';
+        v_own_err := 'proc_exec_sp: Schema 須為 db_owner';
+        RAISE EXCEPTION '%', v_own_err;
     END IF;
 
     -- 參數必須完全由常值組成（可為空）；括號、分號、註解、子查詢、函式呼叫、型別轉換皆無法通過
-    IF v_args !~* ('^[[:space:]]*(' || c_lit || '([[:space:]]*,[[:space:]]*' || c_lit || ')*)?[[:space:]]*$') THEN
-        RAISE EXCEPTION 'proc_exec_sp: 參數僅允許字串、數字、NULL、TRUE、FALSE 常值';
+    IF v_args !~* ('^' || c_s || '(' || c_lit || '(' || c_s || ',' || c_s || c_lit || ')*)?' || c_s || '$') THEN
+        v_own_err := 'proc_exec_sp: 參數僅允許字串、數字、NULL、TRUE、FALSE 常值';
+        RAISE EXCEPTION '%', v_own_err;
     END IF;
     -- 已固定 standard_conforming_strings = on，反斜線不會跳脫；仍一律拒絕，作為額外防護
     IF POSITION(CHR(92) IN v_args) > 0 THEN
-        RAISE EXCEPTION 'proc_exec_sp: 參數不得含反斜線';
+        v_own_err := 'proc_exec_sp: 參數不得含反斜線';
+        RAISE EXCEPTION '%', v_own_err;
     END IF;
   -----------------------------------------------------------------------------------------------------------------------------------------------------------------------
   SELECT db_owner.func_gen_debug_me(v_debug_me, v_debug_date, v_debug_start_time, v_debug_func_schema, v_debug_func_name, '00001', '解析並驗證呼叫格式') INTO v_debug_me;
@@ -138,12 +151,42 @@ BEGIN
       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
      WHERE n.nspname = 'db_owner'
        AND p.proname = v_name;
+    -- db_owner 內若有同名的型別，`name('x')` 可能被解析成型別轉換而非函式呼叫，一併拒絕
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_type t
+                 JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+                WHERE tn.nspname = 'db_owner' AND t.typname = v_name) THEN
+        v_total := 0;
+    END IF;
     IF v_total = 0 OR v_total <> v_ok THEN
-        RAISE EXCEPTION 'proc_exec_sp: 找不到可執行的 SP（須為 db_owner 內 proc_ 開頭、單一回傳值）';
+        v_own_err := 'proc_exec_sp: 找不到可執行的 SP（須為 db_owner 內 proc_ 開頭、單一回傳值）';
+        RAISE EXCEPTION '%', v_own_err;
     END IF;
   ---------------------------------------------------------------------------------------------------------------------------------------------------------------
   SELECT db_owner.func_gen_debug_me(v_debug_me, v_debug_date, v_debug_start_time, v_debug_func_schema, v_debug_func_name, '00002', '檢查目標SP') INTO v_debug_me;
   ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+    -- ========================================================
+    -- 【00025】檢查呼叫者的暫存 Schema
+    -- ========================================================
+    -- 目標 SP 以擁有者權限執行，其中未加 Schema 的名稱若不在 db_owner，會解析到呼叫者的暫存 Schema；
+    -- 呼叫者可事先放入暫存檢視表、含觸發程序或 CHECK 的暫存表、暫存函式與型別，讓擁有者權限執行呼叫者的程式。
+    -- 因此暫存 Schema 內只要有不屬於函式擁有者的物件（表、檢視表、序列、索引、函式、獨立型別）就拒絕執行；
+    -- 代價：呼叫者本身不能先建立自己的暫存物件，只能查詢目標 SP 產生的暫存表
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+                WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
+                  AND c.relowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user))
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                   WHERE p.pronamespace = pg_catalog.pg_my_temp_schema())
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_type t
+                   WHERE t.typnamespace = pg_catalog.pg_my_temp_schema()
+                     AND t.typrelid = 0
+                     AND t.typowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)) THEN
+        v_own_err := 'proc_exec_sp: 暫存 Schema 內有不屬於函式擁有者的物件，請先清除（或改用新連線）';
+        RAISE EXCEPTION '%', v_own_err;
+    END IF;
+  ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT db_owner.func_gen_debug_me(v_debug_me, v_debug_date, v_debug_start_time, v_debug_func_schema, v_debug_func_name, '00025', '檢查呼叫者的暫存Schema') INTO v_debug_me;
+  ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
     -- ========================================================
     -- 【00003】執行目標 SP
@@ -168,7 +211,7 @@ BEGIN
               FROM pg_catalog.pg_class c
              WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
                AND c.relkind = 'r'
-               AND NOT (c.oid = ANY (v_before))
+               AND NOT (c.oid = ANY (COALESCE(v_before, '{}'::OID[])))   -- 連線第一次呼叫時暫存 Schema 尚不存在，ARRAY() 可能為 NULL
                AND c.relowner = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)
         LOOP
             EXECUTE FORMAT('GRANT SELECT ON pg_temp.%I TO %I', v_rec.relname, session_user);
@@ -190,19 +233,27 @@ BEGIN
 
     RETURN v_result;   -- 原樣轉傳目標 SP 的回傳值
 
-EXCEPTION WHEN OTHERS THEN
-    PERFORM db_owner.func_py_insert_debug(
-        'insert into db_owner.debug_log_f ' || v_debug_me || ')'
-    );
-    GET STACKED DIAGNOSTICS
-        v_t1 = MESSAGE_TEXT,
-        v_t2 = RETURNED_SQLSTATE;
-    -- 刻意與標準結構不同：不附 PG_EXCEPTION_CONTEXT，也不回傳非本函式產生的原訊息，
-    -- 因為型別轉換失敗與目標 SP 的錯誤訊息可能帶出參數值（含敏感資料）
-    IF v_t1 LIKE 'proc_exec_sp: %' THEN
-        RAISE EXCEPTION '%', v_t1;   -- 本函式自己的驗證訊息，內容固定、不含輸入
-    END IF;
-    RAISE EXCEPTION USING ERRCODE = v_t2, MESSAGE = 'proc_exec_sp: 目標 SP 執行失敗，SQLSTATE ' || v_t2;
+EXCEPTION
+    WHEN query_canceled THEN
+        -- 查詢取消（statement_timeout 或使用者取消）不屬於 OTHERS，須另外處理，否則原始訊息與 context 會帶出參數值
+        PERFORM db_owner.func_py_insert_debug(
+            'insert into db_owner.debug_log_f ' || v_debug_me || ')'
+        );
+        RAISE EXCEPTION USING ERRCODE = '57014', MESSAGE = 'proc_exec_sp: 查詢已取消';
+    WHEN OTHERS THEN
+        PERFORM db_owner.func_py_insert_debug(
+            'insert into db_owner.debug_log_f ' || v_debug_me || ')'
+        );
+        GET STACKED DIAGNOSTICS
+            v_t1 = MESSAGE_TEXT,
+            v_t2 = RETURNED_SQLSTATE;
+        -- 刻意與標準結構不同：不附 PG_EXCEPTION_CONTEXT，也不回傳非本函式產生的原訊息，
+        -- 因為型別轉換失敗與目標 SP 的錯誤訊息可能帶出參數值（含敏感資料）；
+        -- 是否為本函式自己的驗證訊息，由 v_own_err 旗標判定，不依訊息文字
+        IF v_own_err IS NOT NULL THEN
+            RAISE EXCEPTION '%', v_own_err;   -- 固定文字、不含輸入
+        END IF;
+        RAISE EXCEPTION USING ERRCODE = v_t2, MESSAGE = 'proc_exec_sp: 執行失敗，SQLSTATE ' || v_t2;
 
 END LMAIN;
 $$;

@@ -4,8 +4,9 @@
 -- 權限範圍：連線資料庫、proc_exec_sp 的 EXECUTE、
 --           db_owner 與 cr_admin 的 USAGE，以及兩個 Schema 現有及未來新增資料表的 SELECT；
 --           無任何 INSERT／UPDATE／DELETE
--- 用法    ：以 superuser 部署帳號執行；密碼在執行時以 \password 互動輸入，
---           不經命令列參數、不進 shell 歷史與伺服器記錄
+-- 用法    ：以 superuser 部署帳號執行；密碼在執行時以 \password 互動輸入，不經命令列參數與 shell 歷史
+--           （psql 於用戶端雜湊後送出；伺服器若設 log_statement 為 ddl／all，雜湊值仍會被記錄）
+--           還原：DROP OWNED BY apusr4; DROP ROLE apusr4;
 --           psql -f create_user_apusr4.sql
 -- 前提    ：1. db_owner.proc_exec_sp 已部署（見 db_owner.fun_proc_exec_sp.sql）。
 --           2. 執行帳號須能建立角色、授權，且是各資料表擁有者的成員（superuser 即滿足）；
@@ -15,11 +16,23 @@
 -- ============================================================
 \set ON_ERROR_STOP on
 
--- 全部授權在同一交易內，任一步失敗就整批還原，不留下半套權限
-BEGIN;
-
--- 1. 建立角色（已存在時會失敗，不覆蓋既有角色）；密碼於本腳本最後以 \password 設定
+-- 1. 建立角色並設定密碼。\password 須等人工輸入，不放在持有大量鎖的授權交易內；
+--    此時角色尚無任何權限，後續授權失敗只會留下無權限的角色（重跑前先 DROP ROLE apusr4）。
+--    已存在的角色會使 CREATE ROLE 失敗而停止，不覆蓋。
 CREATE ROLE apusr4 LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+\password apusr4
+
+-- 密碼未設定（兩次直接按 Enter 或非互動執行）時停止，避免留下無密碼的可登入角色
+DO $$
+BEGIN
+    IF (SELECT rolpassword IS NULL FROM pg_catalog.pg_authid WHERE rolname = 'apusr4') THEN
+        RAISE EXCEPTION '密碼未設定，已停止（請 DROP ROLE apusr4 後重跑）';
+    END IF;
+END
+$$;
+
+-- 其餘授權在同一交易內，任一步失敗就整批還原
+BEGIN;
 
 -- 2. 資料庫連線權限（資料庫名稱取目前連線的資料庫）
 DO $$
@@ -60,8 +73,5 @@ BEGIN
     END LOOP;
 END
 $$;
-
--- 5. 設定密碼：互動輸入並在用戶端雜湊後送出，明文不經命令列與伺服器記錄
-\password apusr4
 
 COMMIT;
