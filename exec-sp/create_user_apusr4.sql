@@ -4,14 +4,22 @@
 -- 權限範圍：連線資料庫、proc_exec_sp 的 EXECUTE、
 --           db_owner 與 cr_admin 的 USAGE，以及兩個 Schema 現有及未來新增資料表的 SELECT；
 --           無任何 INSERT／UPDATE／DELETE
--- 用法    ：以部署帳號（資料表與函式擁有者）執行，密碼由命令列傳入，不寫在檔案內
---           psql -v apusr4_password='<密碼>' -f create_user_apusr4.sql
--- 前提    ：db_owner.proc_exec_sp 已部署（見 db_owner.fun_proc_exec_sp.sql）
+-- 用法    ：以 superuser 部署帳號執行；密碼在執行時以 \password 互動輸入，
+--           不經命令列參數、不進 shell 歷史與伺服器記錄
+--           psql -f create_user_apusr4.sql
+-- 前提    ：1. db_owner.proc_exec_sp 已部署（見 db_owner.fun_proc_exec_sp.sql）。
+--           2. 執行帳號須能建立角色、授權，且是各資料表擁有者的成員（superuser 即滿足）；
+--              否則 ALTER DEFAULT PRIVILEGES FOR ROLE 會失敗，整個腳本在交易內還原。
+-- 注意    ：不收回 PUBLIC 預設的資料庫 TEMP 與 public Schema CREATE 權限（會影響其他帳號），
+--           也不排除 db_owner 的 debug_log_s、debug_log_f（使用者要求讀取全部資料表）。
 -- ============================================================
 \set ON_ERROR_STOP on
 
--- 1. 建立角色（已存在時會失敗，不覆蓋既有角色）
-CREATE ROLE apusr4 LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'apusr4_password';
+-- 全部授權在同一交易內，任一步失敗就整批還原，不留下半套權限
+BEGIN;
+
+-- 1. 建立角色（已存在時會失敗，不覆蓋既有角色）；密碼於本腳本最後以 \password 設定
+CREATE ROLE apusr4 LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
 
 -- 2. 資料庫連線權限（資料庫名稱取目前連線的資料庫）
 DO $$
@@ -25,26 +33,35 @@ GRANT EXECUTE ON FUNCTION db_owner.proc_exec_sp(TEXT) TO apusr4;
 
 -- 4. 可唯讀的 Schema：USAGE（不給 CREATE，無法建立物件）、現有資料表與檢視表 SELECT、
 --    未來新增資料表自動 SELECT。
---    預設權限只對「建立資料表的角色」生效，故依各 Schema 現有資料表的擁有者逐一設定；
---    之後由其他角色建立的資料表需另行授權
+--    預設權限只對「建立資料表的角色」生效，故對各 Schema 現有資料表的擁有者與 Schema 擁有者逐一設定
+--    （Schema 內還沒有資料表時，仍會設定 Schema 擁有者）；之後由其他角色建立的資料表需另行授權
 DO $$
 DECLARE
     v_schema TEXT;   -- 開放唯讀的 Schema
-    v_owner  TEXT;   -- 該 Schema 內資料表的擁有者
+    v_owner  TEXT;   -- 該 Schema 內資料表的擁有者，以及 Schema 擁有者
 BEGIN
     FOREACH v_schema IN ARRAY ARRAY['db_owner', 'cr_admin'] LOOP
         EXECUTE FORMAT('GRANT USAGE ON SCHEMA %I TO apusr4', v_schema);
         EXECUTE FORMAT('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO apusr4', v_schema);
 
         FOR v_owner IN
-            SELECT DISTINCT pg_catalog.pg_get_userbyid(c.relowner)
+            SELECT pg_catalog.pg_get_userbyid(c.relowner)
               FROM pg_catalog.pg_class c
               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = v_schema
                AND c.relkind IN ('r', 'v')
+            UNION
+            SELECT pg_catalog.pg_get_userbyid(n.nspowner)
+              FROM pg_catalog.pg_namespace n
+             WHERE n.nspname = v_schema
         LOOP
             EXECUTE FORMAT('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON TABLES TO apusr4', v_owner, v_schema);
         END LOOP;
     END LOOP;
 END
 $$;
+
+-- 5. 設定密碼：互動輸入並在用戶端雜湊後送出，明文不經命令列與伺服器記錄
+\password apusr4
+
+COMMIT;
