@@ -12,7 +12,7 @@ LANGUAGE plpgsql
 SECURITY DEFINER                       -- 以擁有者權限執行被呼叫的 SP；使用者本身只需 EXECUTE 此函式
 EXECUTE ON MASTER                      -- 只能在 master 執行，避免被分散式查詢派送到 segment
 SET search_path = db_owner, pg_temp    -- 固定 search_path；pg_temp 放最後，未限定名稱不會先解析到呼叫者的暫存物件
-SET standard_conforming_strings = on   -- 固定字串常值規則，驗證用的正規表示式與 LIKE 不受呼叫者設定影響
+SET standard_conforming_strings = on   -- 固定字串常值規則，驗證用的正規表示式不受呼叫者設定影響
 AS $$
 <<LMAIN>>
 DECLARE
@@ -176,7 +176,8 @@ BEGIN
                 WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
                   AND c.relowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user))
        OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
-                   WHERE p.pronamespace = pg_catalog.pg_my_temp_schema())
+                   WHERE p.pronamespace = pg_catalog.pg_my_temp_schema()
+                     AND p.proowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user))
        OR EXISTS (SELECT 1 FROM pg_catalog.pg_type t
                    WHERE t.typnamespace = pg_catalog.pg_my_temp_schema()
                      AND t.typrelid = 0
@@ -211,7 +212,7 @@ BEGIN
               FROM pg_catalog.pg_class c
              WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
                AND c.relkind = 'r'
-               AND NOT (c.oid = ANY (COALESCE(v_before, '{}'::OID[])))   -- 連線第一次呼叫時暫存 Schema 尚不存在，ARRAY() 可能為 NULL
+               AND NOT (c.oid = ANY (COALESCE(v_before, '{}'::OID[])))   -- 防禦性處理：避免陣列為 NULL 時整個條件變成 NULL 而漏授權
                AND c.relowner = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)
         LOOP
             EXECUTE FORMAT('GRANT SELECT ON pg_temp.%I TO %I', v_rec.relname, session_user);
@@ -236,14 +237,26 @@ BEGIN
 EXCEPTION
     WHEN query_canceled THEN
         -- 查詢取消（statement_timeout 或使用者取消）不屬於 OTHERS，須另外處理，否則原始訊息與 context 會帶出參數值
-        PERFORM db_owner.func_py_insert_debug(
-            'insert into db_owner.debug_log_f ' || v_debug_me || ')'
-        );
+        -- 寫失敗紀錄本身若再失敗（連線、權限或再次取消），不得蓋掉遮罩後的對外訊息與原 SQLSTATE
+        BEGIN
+            PERFORM db_owner.func_py_insert_debug(
+                'insert into db_owner.debug_log_f ' || v_debug_me || ')'
+            );
+        EXCEPTION
+            WHEN query_canceled THEN NULL;
+            WHEN OTHERS THEN NULL;
+        END;
         RAISE EXCEPTION USING ERRCODE = '57014', MESSAGE = 'proc_exec_sp: 查詢已取消';
     WHEN OTHERS THEN
-        PERFORM db_owner.func_py_insert_debug(
-            'insert into db_owner.debug_log_f ' || v_debug_me || ')'
-        );
+        -- 寫失敗紀錄本身若再失敗（連線、權限或再次取消），不得蓋掉遮罩後的對外訊息與原 SQLSTATE
+        BEGIN
+            PERFORM db_owner.func_py_insert_debug(
+                'insert into db_owner.debug_log_f ' || v_debug_me || ')'
+            );
+        EXCEPTION
+            WHEN query_canceled THEN NULL;
+            WHEN OTHERS THEN NULL;
+        END;
         GET STACKED DIAGNOSTICS
             v_t1 = MESSAGE_TEXT,
             v_t2 = RETURNED_SQLSTATE;

@@ -6,20 +6,21 @@
 --           無任何 INSERT／UPDATE／DELETE
 -- 用法    ：以 superuser 部署帳號執行；密碼在執行時以 \password 互動輸入，不經命令列參數與 shell 歷史
 --           （psql 於用戶端雜湊後送出；伺服器若設 log_statement 為 ddl／all，雜湊值仍會被記錄）
---           還原：DROP OWNED BY apusr4; DROP ROLE apusr4;
+--           還原：先盤點 apusr4 持有的物件；確認可一併刪除才用 DROP OWNED BY apusr4; DROP ROLE apusr4;（見 README）
 --           psql -f create_user_apusr4.sql
 -- 前提    ：1. db_owner.proc_exec_sp 已部署（見 db_owner.fun_proc_exec_sp.sql）。
 --           2. 執行帳號須能建立角色、授權，且是各資料表擁有者的成員（superuser 即滿足）；
---              否則 ALTER DEFAULT PRIVILEGES FOR ROLE 會失敗，整個腳本在交易內還原。
+--              否則 ALTER DEFAULT PRIVILEGES FOR ROLE 會失敗，授權交易還原（角色維持 NOLOGIN）。
 -- 注意    ：不收回 PUBLIC 預設的資料庫 TEMP 與 public Schema CREATE 權限（會影響其他帳號），
 --           也不排除 db_owner 的 debug_log_s、debug_log_f（使用者要求讀取全部資料表）。
 -- ============================================================
 \set ON_ERROR_STOP on
 
 -- 1. 建立角色並設定密碼。\password 須等人工輸入，不放在持有大量鎖的授權交易內；
---    此時角色尚無任何權限，後續授權失敗只會留下無權限的角色（重跑前先 DROP ROLE apusr4）。
+--    角色先以 NOLOGIN 建立，密碼確認與授權全部成功後，才在授權交易最後改為 LOGIN；
+--    中途失敗只會留下不能登入的角色（重跑前先 DROP ROLE apusr4）。
 --    已存在的角色會使 CREATE ROLE 失敗而停止，不覆蓋。
-CREATE ROLE apusr4 LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+CREATE ROLE apusr4 NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
 \password apusr4
 
 -- 密碼未設定（兩次直接按 Enter 或非互動執行）時停止，避免留下無密碼的可登入角色
@@ -73,5 +74,8 @@ BEGIN
     END LOOP;
 END
 $$;
+
+-- 6. 全部授權成功後才允許登入
+ALTER ROLE apusr4 LOGIN;
 
 COMMIT;

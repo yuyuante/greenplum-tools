@@ -39,15 +39,15 @@ SELECT db_owner.proc_exec_sp('db_owner.proc_gen_daily_report(''20261201'')');
 psql -f create_user_apusr4.sql
 ```
 
-- 以 superuser 部署帳號執行；密碼在執行時以 `\password` 互動輸入，不經命令列與 shell 歷史（伺服器若記錄 DDL，雜湊值仍會被記錄）。密碼未設定時腳本停止；角色先建立再授權，授權在同一交易內，失敗只會留下無權限的角色。
-- 還原：`DROP OWNED BY apusr4; DROP ROLE apusr4;`
+- 以 superuser 部署帳號執行；密碼在執行時以 `\password` 互動輸入，不經命令列與 shell 歷史（伺服器若記錄 DDL，雜湊值仍會被記錄）。密碼未設定時腳本停止；角色先以 `NOLOGIN` 建立，密碼確認與授權在同一交易內全部成功後才改為 `LOGIN`；中途失敗只會留下不能登入的角色。空密碼的行為取決於 psql 與伺服器版本，部署前須在實際版本測試（兩次 Enter、EOF、輸入不一致）。
+- 還原：先查 `apusr4` 在各資料庫持有的物件與相依（`DROP OWNED` 會連持有的物件一併刪除，且只作用於目前資料庫）；確認可刪除，才在每個相關資料庫執行 `DROP OWNED BY apusr4;`，最後 `DROP ROLE apusr4;`。若角色已建立過物件而要保留，改用 `REVOKE` 與 `ALTER DEFAULT PRIVILEGES ... REVOKE` 逐項回收。
 - 預設 SELECT 對這兩個 Schema 現有資料表的擁有者與 Schema 擁有者生效；其他角色新建的資料表需另行授權。
 
 ## 已知限制
 
 - 開放範圍：有 `EXECUTE` 權限者可執行 `db_owner` 內任何符合條件的 `proc_` SP，未加白名單（使用者決定先不限制）。
-- 使用者仍繼承 PUBLIC 預設的資料庫 `TEMP` 與 `public` Schema 的 `CREATE` 權限（收回會影響其他帳號）。直接呼叫其他 Schema 的函式已被拒；暫存 Schema 的預先佔位以第 3a 項擋下；`public` Schema 內的物件僅在目標 SP 使用未限定名稱且 `search_path` 解析得到時才有影響（`search_path` 固定為 `db_owner, pg_temp`）。目標 SP 若自行設定 `search_path` 而未保留此安排，不在本函式保證範圍。
+- 使用者仍繼承 PUBLIC 預設的資料庫 `TEMP` 與 `public` Schema 的 `CREATE` 權限（收回會影響其他帳號）。直接呼叫其他 Schema 的函式已被拒；暫存 Schema 的預先佔位以第 3a 項擋下；`public` Schema 內的物件僅在目標 SP 使用未限定名稱且 `search_path` 解析得到時才有影響（`search_path` 固定為 `db_owner, pg_temp`）。目標 SP 若明確引用 `public` 內的物件，或自行設定 `search_path` 而未保留此安排，不在本函式保證範圍。重新部署時須確認實際 `proowner`（`CREATE OR REPLACE` 不會變更擁有者）。
 - 使用者可讀取 `db_owner` 全部資料表，含 `debug_log_s`、`debug_log_f`（使用者要求讀取全部）。
 - 擁有者不同的 `proc_` SP 不在可執行範圍。
-- 本函式只保證參數是合法常值，不限制常值內容。目標 SP 若以 `||` 串接參數組成動態 SQL，注入內容會以擁有者權限執行。2026-12-21 於測試環境掃描：可執行的 `proc_` SP 共 862 支，其中 33 支的 `EXECUTE` 含 `||` 串接（是否串接參數須逐支確認）、2 支使用 `format` 或 `quote_*`、5 支使用 `CREATE TEMP TABLE IF NOT EXISTS`（已由第 3a 項擋下）、0 支自設 `search_path`。開放給不受信任的帳號前，須逐支確認這 33 支，或改為白名單。
+- 本函式只保證參數是合法常值，不限制常值內容。目標 SP 若以 `||` 串接參數組成動態 SQL，注入內容會以擁有者權限執行。2026-12-21 於測試環境掃描：可執行的 `proc_` SP 共 862 支，其中 33 支的 `EXECUTE` 含 `||` 串接（是否串接參數須逐支確認）、2 支使用 `format` 或 `quote_*`、5 支使用 `CREATE TEMP TABLE IF NOT EXISTS`（已由第 3a 項擋下）、0 支自設 `search_path`。這只是語法特徵統計，33 支是優先檢查清單；先把參數組成變數再 `EXECUTE` 的寫法、格式化與間接呼叫，也須檢查變數來源。開放給不受信任的帳號前，須逐支確認，或改為白名單。
 - `EXECUTE ON MASTER` 用於非集合回傳函式；在 Greenplum 6.26.3 測試環境可建立並正常執行（`pg_proc.proexeclocation = m`），升級版本或遷移時須重新驗證。
