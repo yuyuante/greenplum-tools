@@ -49,3 +49,5 @@ psql -f create_user_apusr4.sql
 - 使用者仍繼承 PUBLIC 預設的資料庫 `TEMP` 與 `public` Schema 的 `CREATE` 權限（收回會影響其他帳號）。直接呼叫其他 Schema 的函式已被拒；暫存 Schema 的預先佔位以第 3a 項擋下；`public` Schema 內的物件僅在目標 SP 使用未限定名稱且 `search_path` 解析得到時才有影響（`search_path` 固定為 `db_owner, pg_temp`）。目標 SP 若自行設定 `search_path` 而未保留此安排，不在本函式保證範圍。
 - 使用者可讀取 `db_owner` 全部資料表，含 `debug_log_s`、`debug_log_f`（使用者要求讀取全部）。
 - 擁有者不同的 `proc_` SP 不在可執行範圍。
+- 本函式只保證參數是合法常值，不限制常值內容。目標 SP 若以 `||` 串接參數組成動態 SQL，注入內容會以擁有者權限執行。2026-12-21 於測試環境掃描：可執行的 `proc_` SP 共 862 支，其中 33 支的 `EXECUTE` 含 `||` 串接（是否串接參數須逐支確認）、2 支使用 `format` 或 `quote_*`、5 支使用 `CREATE TEMP TABLE IF NOT EXISTS`（已由第 3a 項擋下）、0 支自設 `search_path`。開放給不受信任的帳號前，須逐支確認這 33 支，或改為白名單。
+- `EXECUTE ON MASTER` 用於非集合回傳函式；在 Greenplum 6.26.3 測試環境可建立並正常執行（`pg_proc.proexeclocation = m`），升級版本或遷移時須重新驗證。
