@@ -78,6 +78,15 @@ END
 $$;
 
 -- 6. 全部授權成功後才允許登入
+-- 開放登入前在同一交易內再確認一次：角色仍存在、密碼仍有效（查無角色視同未設定）
+DO $$
+BEGIN
+    IF COALESCE((SELECT rolpassword IS NULL OR rolpassword = 'md5' || md5('apusr4')
+                   FROM pg_catalog.pg_authid WHERE rolname = 'apusr4'), TRUE) THEN
+        RAISE EXCEPTION '密碼未設定或角色不存在，不開放登入';
+    END IF;
+END
+$$;
 ALTER ROLE apusr4 LOGIN;
 
 COMMIT;
