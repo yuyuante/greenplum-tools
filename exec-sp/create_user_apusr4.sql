@@ -9,8 +9,8 @@
 --           還原：先盤點 apusr4 持有的物件；確認可一併刪除才用 DROP OWNED BY apusr4; DROP ROLE apusr4;（見 README）
 --           psql -f create_user_apusr4.sql
 -- 前提    ：1. db_owner.proc_exec_sp 已部署（見 db_owner.fun_proc_exec_sp.sql）。
---           2. 執行帳號須能建立角色、授權，且是各資料表擁有者的成員（superuser 即滿足）；
---              否則 ALTER DEFAULT PRIVILEGES FOR ROLE 會失敗，授權交易還原（角色維持 NOLOGIN）。
+--           2. 執行帳號須是 superuser（密碼檢查要讀 pg_authid，預設權限要以各資料表擁有者的身分設定）；
+--              授權交易失敗時只會還原授權，角色與密碼已提交，維持 NOLOGIN，須 DROP ROLE 後重跑。
 -- 注意    ：不收回 PUBLIC 預設的資料庫 TEMP 與 public Schema CREATE 權限（會影響其他帳號），
 --           也不排除 db_owner 的 debug_log_s、debug_log_f（使用者要求讀取全部資料表）。
 -- ============================================================
@@ -23,10 +23,12 @@
 CREATE ROLE apusr4 NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
 \password apusr4
 
--- 密碼未設定（兩次直接按 Enter 或非互動執行）時停止，避免留下無密碼的可登入角色
+-- 密碼未設定，或是空密碼（psql 9.4 對空字串仍會送出 md5 雜湊）時停止；
+-- 角色此時仍是 NOLOGIN，停止後不會留下可登入的角色
 DO $$
 BEGIN
-    IF (SELECT rolpassword IS NULL FROM pg_catalog.pg_authid WHERE rolname = 'apusr4') THEN
+    IF (SELECT rolpassword IS NULL OR rolpassword = 'md5' || md5('apusr4')
+          FROM pg_catalog.pg_authid WHERE rolname = 'apusr4') THEN
         RAISE EXCEPTION '密碼未設定，已停止（請 DROP ROLE apusr4 後重跑）';
     END IF;
 END

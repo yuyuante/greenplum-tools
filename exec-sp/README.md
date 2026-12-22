@@ -21,7 +21,7 @@ SELECT db_owner.proc_exec_sp('db_owner.proc_gen_daily_report(''20261201'')');
 1. 格式必須是 `db_owner.name(參數)`；名稱僅限未加引號的識別字。
 2. 參數只能是字串、數字、`NULL`、`TRUE`、`FALSE` 常值（字串內容可含括號、分號等字元，不會被當成語法）；不支援 `::型別`；常值以外的 SQL 運算式、函式呼叫、子查詢與反斜線皆被拒；空白只認 ASCII；呼叫字串結尾可有一個分號。
 3. 目標必須在 `db_owner`，名稱以 `proc_` 開頭、擁有者與本函式擁有者相同（無論擁有者是否 superuser）、不是彙總或窗函式、不回傳多列、不是 `proc_exec_sp` 自身、`db_owner` 內無同名型別；同名的所有多載都符合才放行。
-3a. 呼叫者的暫存 Schema 內，只要有不屬於函式擁有者的物件（表、檢視表、序列、索引、函式、獨立型別）就拒絕執行，避免呼叫者預先放置物件，讓擁有者權限執行其程式；因此呼叫者不能先建立自己的暫存物件，只能查詢目標 SP 產生的暫存表（新連線即可清空）。
+3a. 呼叫者的暫存 Schema 內，只要有不屬於函式擁有者的物件（表、檢視表、序列、索引、獨立型別），或有任何函式，就拒絕執行，避免呼叫者預先放置物件，讓擁有者權限執行其程式；因此呼叫者不能先建立自己的暫存物件，只能查詢目標 SP 產生的暫存表（新連線即可清空）。
 4. 固定 `search_path = db_owner, pg_temp` 與 `standard_conforming_strings = on`，驗證規則不受呼叫者設定影響，且規則不依賴反斜線跳脫。
 5. `EXECUTE ON MASTER`；錯誤訊息固定文字，debug log 的 `PARAM` 只記錄有無輸入。
 
@@ -39,8 +39,8 @@ SELECT db_owner.proc_exec_sp('db_owner.proc_gen_daily_report(''20261201'')');
 psql -f create_user_apusr4.sql
 ```
 
-- 以 superuser 部署帳號執行；密碼在執行時以 `\password` 互動輸入，不經命令列與 shell 歷史（伺服器若記錄 DDL，雜湊值仍會被記錄）。密碼未設定時腳本停止；角色先以 `NOLOGIN` 建立，密碼確認與授權在同一交易內全部成功後才改為 `LOGIN`；中途失敗只會留下不能登入的角色。空密碼的行為取決於 psql 與伺服器版本，部署前須在實際版本測試（兩次 Enter、EOF、輸入不一致）。
-- 還原：先查 `apusr4` 在各資料庫持有的物件與相依（`DROP OWNED` 會連持有的物件一併刪除，且只作用於目前資料庫）；確認可刪除，才在每個相關資料庫執行 `DROP OWNED BY apusr4;`，最後 `DROP ROLE apusr4;`。若角色已建立過物件而要保留，改用 `REVOKE` 與 `ALTER DEFAULT PRIVILEGES ... REVOKE` 逐項回收。
+- 以 superuser 部署帳號執行；密碼在執行時以 `\password` 互動輸入，不經命令列與 shell 歷史（伺服器若記錄 DDL，雜湊值仍會被記錄）。密碼未設定時腳本停止；角色先以 `NOLOGIN` 建立，密碼確認與授權在同一交易內全部成功後才改為 `LOGIN`；中途失敗只會留下不能登入的角色。空密碼：psql 9.4 對空字串仍會送出 md5 雜湊，腳本因此一併檢查「空密碼的雜湊」；其他版本的行為不同，部署前須在實際版本測試（兩次 Enter、EOF、輸入不一致）。
+- 還原：先查 `apusr4` 在各資料庫持有的物件與相依（`DROP OWNED` 會連持有的物件一併刪除，且只作用於目前資料庫）；確認可刪除，才在每個相關資料庫執行 `DROP OWNED BY apusr4;`，最後 `DROP ROLE apusr4;`；`DROP OWNED` 須連到授權所在的每個資料庫分別執行。若要一併移除執行器，另執行 `DROP FUNCTION db_owner.proc_exec_sp(TEXT);`。若角色已建立過物件而要保留，改用 `REVOKE` 與 `ALTER DEFAULT PRIVILEGES ... REVOKE` 逐項回收。
 - 預設 SELECT 對這兩個 Schema 現有資料表的擁有者與 Schema 擁有者生效；其他角色新建的資料表需另行授權。
 
 ## 已知限制
